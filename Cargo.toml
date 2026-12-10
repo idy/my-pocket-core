@@ -1,0 +1,27 @@
+[package]
+name = "my-pocket-core"
+description = "Shared core library for My Pocket Vocabulary and My Pocket Library."
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+rust-version = "1.88"
+publish = false
+
+[features]
+default = []
+# Allows `file://` URLs in `catalog::open` for offline integration tests in
+# downstream crates (enable only under `[dev-dependencies]`).
+test-file-urls = []
+
+[dependencies]
+flate2 = "1"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tar = { version = "0.4", default-features = false }
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
