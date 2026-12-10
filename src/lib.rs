@@ -54,9 +54,10 @@ pub fn replace_file(from: &Path, to: &Path) -> std::io::Result<()> {
         let dst: Vec<u16> = to.as_os_str().encode_wide().chain(Some(0)).collect();
         let ok = unsafe { MoveFileExW(src.as_ptr(), dst.as_ptr(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) };
         if ok != 0 {
-            return Ok(());
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
         }
-        return Err(std::io::Error::last_os_error());
     }
     #[cfg(not(windows))]
     {
