@@ -15,8 +15,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{BufReader, Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
@@ -510,21 +511,29 @@ impl Read for Counting<'_> {
 }
 
 /// Streams a collection's `.tar.gz` pack, settling each episode as soon as all
-/// its files arrive and match their declared SHA-256.
-fn unpack<D, E>(container: &Path, info: &Dir<D, E>, policy: Policy, progress: &dyn Fn(Step)) -> Result<()> {
-    let pack = info.pack.as_ref().ok_or_else(|| broken("the collection has no pack"))?;
-    let wanted: HashMap<&str, &Episode<E>> = info
-        .episodes
-        .iter()
-        .filter(|e| valid_episode(e, policy) && !installed(container, e, policy))
-        .map(|e| (e.dir.as_str(), e))
-        .collect();
+/// its files arrive and match their declared SHA-256. Returns the directory
+/// names of episodes settled from the pack.
+fn unpack<D, E>(
+    container: &Path,
+    info: &Dir<D, E>,
+    missing: &[&Episode<E>],
+    policy: Policy,
+    progress: &dyn Fn(Step),
+) -> (HashSet<String>, Result<()>) {
+    let mut settled = HashSet::new();
+    let Some(pack) = info.pack.as_ref() else {
+        return (settled, Err(broken("the collection has no pack")));
+    };
+    let wanted: HashMap<&str, &Episode<E>> =
+        missing.iter().copied().filter(|e| valid_episode(e, policy)).map(|e| (e.dir.as_str(), e)).collect();
     let staging = container.join(".pack.part");
     let _ = std::fs::remove_dir_all(&staging);
     let mut done = HashMap::<String, HashSet<String>>::new();
-    fs::create_dir(&staging).map_err(broken)?;
+    if let Err(e) = fs::create_dir(&staging).map_err(broken) {
+        return (settled, Err(e));
+    }
     let result = (|| -> Result<()> {
-        let reader = Counting { inner: open(&pack.url)?, progress };
+        let reader = BufReader::with_capacity(64 << 10, Counting { inner: open(&pack.url)?, progress });
         let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(reader));
         let network = |e: std::io::Error| Failure::Network(e.to_string());
         for entry in archive.entries().map_err(network)? {
@@ -547,13 +556,14 @@ fn unpack<D, E>(container: &Path, info: &Dir<D, E>, policy: Policy, progress: &d
             files.insert(name.clone());
             if files.len() == episode.files.len() {
                 settle(&into, container, episode)?;
+                settled.insert(episode.dir.clone());
                 progress(Step::Settled);
             }
         }
         Ok(())
     })();
     let _ = std::fs::remove_dir_all(&staging);
-    result
+    (settled, result)
 }
 
 /// Installs every missing episode of a collection, using its `.tar.gz` pack
@@ -578,15 +588,16 @@ pub fn install_collection<D, E>(
     let whole = missing.len() > 1
         && (!policy.pack_only_when_empty || missing.len() == info.episodes.len())
         && info.pack.is_some();
-    let packed = if whole { unpack(container, info, policy, progress) } else { Ok(()) };
+    let (settled_in_pack, packed) =
+        if whole { unpack(container, info, &missing, policy, progress) } else { (HashSet::new(), Ok(())) };
     let mut first = packed.err();
-    for episode in info.episodes.iter().filter(|e| !installed(container, e, policy)) {
+    for episode in missing.iter().copied().filter(|e| !settled_in_pack.contains(&e.dir)) {
         if let Err(e) = install_episode(container, episode, policy, progress) {
             first.get_or_insert(e);
         }
     }
     match first {
-        Some(e) if info.episodes.iter().any(|e| !installed(container, e, policy)) => Err(e),
+        Some(e) if missing.iter().any(|ep| !installed(container, ep, policy)) => Err(e),
         _ => Ok(()),
     }
 }
@@ -753,6 +764,8 @@ impl Status {
 pub struct Downloads {
     tx: mpsc::Sender<Task>,
     status: Arc<Mutex<Status>>,
+    active_done: Arc<AtomicU64>,
+    settled: Arc<AtomicU64>,
 }
 
 impl Downloads {
@@ -763,42 +776,59 @@ impl Downloads {
     {
         let (tx, rx) = mpsc::channel::<Task>();
         let status = Arc::new(Mutex::new(Status::default()));
+        let active_done = Arc::new(AtomicU64::new(0));
+        let settled = Arc::new(AtomicU64::new(0));
         let shared = status.clone();
+        let worker_done = active_done.clone();
+        let worker_settled = settled.clone();
         let again = tx.clone();
         std::thread::spawn(move || {
             for task in rx {
                 {
                     let mut s = shared.lock().unwrap();
                     s.queued.retain(|t| t != &task);
-                    s.current = Some((task.clone(), 0, expected::<D, E>(&task, policy)));
+                    worker_done.store(0, Ordering::Relaxed);
+                    s.current = Some((task.clone(), 0, 0));
                 }
-                let progress = |step: Step| {
+                // Compute expected byte total off-lock so the UI thread never
+                // blocks on `.pocket-dir.json` or `installed()` filesystem I/O.
+                let total = expected::<D, E>(&task, policy);
+                {
                     let mut s = shared.lock().unwrap();
-                    match step {
-                        Step::Bytes(n) => {
-                            if let Some((_, done, _)) = &mut s.current {
-                                *done += n;
-                            }
-                        }
-                        Step::Settled => s.settled += 1,
+                    if let Some((_, _, exp)) = &mut s.current {
+                        *exp = total;
+                    }
+                }
+                let progress = |step: Step| match step {
+                    Step::Bytes(n) => {
+                        worker_done.fetch_add(n, Ordering::Relaxed);
+                    }
+                    Step::Settled => {
+                        worker_settled.fetch_add(1, Ordering::Relaxed);
                     }
                 };
                 let result = run::<D, E>(&task, policy, &progress);
+                // Scan for outdated episodes off-lock before queuing updates.
+                let updates = match (&result, &task) {
+                    (Ok(()), Task::Sync { root, .. }) if policy.auto_queue_outdated => outdated::<D, E>(root, policy)
+                        .into_iter()
+                        .map(|(path, dir)| Task::Episode { root: root.clone(), path, dir })
+                        .collect::<Vec<_>>(),
+                    _ => Vec::new(),
+                };
                 let mut s = shared.lock().unwrap();
                 s.current = None;
+                worker_done.store(0, Ordering::Relaxed);
                 s.finished += 1;
                 match result {
                     Err(e) => s.failures.push((task.clone(), e)),
                     Ok(()) => {
-                        if let Task::Sync { root, .. } = &task {
+                        if matches!(task, Task::Sync { .. }) {
                             s.synced += 1;
-                            if policy.auto_queue_outdated {
-                                for (path, dir) in outdated::<D, E>(root, policy) {
-                                    let update = Task::Episode { root: root.clone(), path, dir };
-                                    if !s.queued.contains(&update) {
-                                        s.queued.push(update.clone());
-                                        let _ = again.send(update);
-                                    }
+                            for update in updates {
+                                if !s.queued.contains(&update) {
+                                    s.queued.push(update.clone());
+                                    let _ = again.send(update);
                                 }
                             }
                         }
@@ -806,7 +836,7 @@ impl Downloads {
                 }
             }
         });
-        Downloads { tx, status }
+        Downloads { tx, status, active_done, settled }
     }
 
     /// Enqueues `task` unless an identical task is already queued or running.
@@ -822,8 +852,12 @@ impl Downloads {
     /// Returns a snapshot of current progress and drains unreported failures.
     pub fn status(&self) -> Status {
         let mut s = self.status.lock().unwrap();
-        let copy = s.clone();
+        let mut copy = s.clone();
         s.failures.clear();
+        if let Some((_, done, _)) = &mut copy.current {
+            *done = self.active_done.load(Ordering::Relaxed);
+        }
+        copy.settled = self.settled.load(Ordering::Relaxed);
         copy
     }
 }
@@ -847,11 +881,19 @@ fn expected<D: DeserializeOwned, E: DeserializeOwned>(task: &Task, policy: Polic
         Task::File { size, .. } => *size,
         Task::Collection { root, path } => collection_info::<D, E>(root, path, policy)
             .map(|(dir, info)| {
-                let missing = info.episodes.iter().filter(|e| !installed(&dir, e, policy)).count();
-                let use_pack = missing > 1 && (!policy.pack_only_when_empty || missing == info.episodes.len());
+                let mut missing_count = 0usize;
+                let mut missing_bytes = 0u64;
+                for ep in &info.episodes {
+                    if !installed(&dir, ep, policy) {
+                        missing_count += 1;
+                        missing_bytes = missing_bytes.saturating_add(ep.size());
+                    }
+                }
+                let use_pack =
+                    missing_count > 1 && (!policy.pack_only_when_empty || missing_count == info.episodes.len());
                 match &info.pack {
                     Some(p) if use_pack => p.size,
-                    _ => info.episodes.iter().filter(|e| !installed(&dir, e, policy)).map(Episode::size).sum(),
+                    _ => missing_bytes,
                 }
             })
             .unwrap_or(0),
@@ -1093,6 +1135,21 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(fs::read(root.join(".book-covers/cover.png")).unwrap(), cover_bytes);
+
+        dl.push(Task::Collection { root: root.clone(), path: "en/book".into() });
+        for _ in 0..200 {
+            let st = dl.status();
+            assert!(st.failures.is_empty(), "{:?}", st.failures);
+            if st.finished >= 3 {
+                assert_eq!(st.settled, 2);
+                assert!(st.current.is_none());
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(dl.status().finished >= 3);
+        let (album, info) = collection_info::<Empty, Empty>(&root, "en/book", MPL_POLICY).unwrap();
+        assert!(info.episodes.iter().all(|e| installed(&album, e, MPL_POLICY)));
 
         std::fs::remove_dir_all(base).unwrap();
     }
