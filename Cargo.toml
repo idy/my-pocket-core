@@ -1,7 +1,7 @@
 [package]
 name = "my-pocket-core"
 description = "Shared core library for My Pocket Vocabulary and My Pocket Library."
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 license = "MIT"
 rust-version = "1.88"
