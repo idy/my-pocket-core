@@ -3,8 +3,9 @@
 //! The catalogue (`pocket-dir.json`, version 1) describes a tree of folders
 //! and downloadable collections (textbooks in MPV, albums in MPL), whose
 //! children are episodes/units. Syncing writes each folder's `.pocket-dir.json`
-//! and cover image into the app's writable library root under
-//! `$GIZLET_SAVE_DIR/library/...`.
+//! and cover image into the app's writable library under [`crate::content_dir`].
+//! On brokered Gizlet OS, [`Downloads`] hands shared downloads to the system.
+//! Sync and private downloads always run in the local worker.
 //!
 //! Episodes download either file-by-file into a hidden `.part` staging folder
 //! or from the collection's `.tar.gz` pack unpacked on the fly; each file's
@@ -436,7 +437,7 @@ pub fn present<E>(container: &Path, episode: &Episode<E>) -> bool {
 }
 
 /// Atomically moves a staged episode directory `from` into `container/<dir>`.
-/// Because `$GIZLET_SAVE_DIR/library/...` is app-managed, any existing real
+/// Because the writable library is app-managed, any existing real
 /// directory at `dest` (even one lacking `.pocket-installed`) is backed up to
 /// `.pocket-previous` and replaced atomically. Non-directories and symlinks
 /// are rejected.
@@ -760,10 +761,80 @@ impl Status {
     }
 }
 
+mod service;
+
+enum Event {
+    Started(Task, u64),
+    Finished(Task, Result<()>, Vec<Task>),
+    Submitted(Task),
+    Snapshot(Status),
+}
+
+// Only callers touch the inbox. Neither the worker nor the watch thread can
+// hold its lock while the UI reads progress.
+struct Inbox {
+    events: mpsc::Receiver<Event>,
+    local: Status,
+    remote: Status,
+}
+
+impl Inbox {
+    fn enqueue(&mut self, tx: &mpsc::Sender<Task>, task: Task) {
+        if [&self.local, &self.remote]
+            .iter()
+            .any(|s| s.queued.iter().chain(s.current.iter().map(|(t, _, _)| t)).any(|t| same_task(t, &task)))
+        {
+            return;
+        }
+        self.local.queued.push(task.clone());
+        let _ = tx.send(task);
+    }
+
+    fn drain(&mut self, tx: &mpsc::Sender<Task>) {
+        while let Ok(event) = self.events.try_recv() {
+            let s = &mut self.local;
+            match event {
+                Event::Started(task, total) => {
+                    s.queued.retain(|t| t != &task);
+                    s.current = Some((task, 0, total));
+                }
+                Event::Finished(task, result, updates) => {
+                    s.queued.retain(|t| t != &task);
+                    s.current = None;
+                    s.finished += 1;
+                    if let Err(e) = result {
+                        s.failures.push((task, e));
+                    } else if matches!(task, Task::Sync { .. }) {
+                        s.synced += 1;
+                        for update in updates {
+                            self.enqueue(tx, update);
+                        }
+                    }
+                }
+                Event::Submitted(task) => s.queued.retain(|t| t != &task),
+                Event::Snapshot(mut status) => {
+                    s.failures.append(&mut status.failures);
+                    self.remote = status;
+                }
+            }
+        }
+    }
+}
+
+// The service deliberately omits remote URLs and digests from its snapshots.
+fn same_task(a: &Task, b: &Task) -> bool {
+    match (a, b) {
+        (Task::File { root, rel_dir, name, .. }, Task::File { root: r, rel_dir: d, name: n, .. }) => {
+            root == r && rel_dir == d && name == n
+        }
+        _ => a == b,
+    }
+}
+
 /// Background download worker queue.
 pub struct Downloads {
     tx: mpsc::Sender<Task>,
-    status: Arc<Mutex<Status>>,
+    inbox: Mutex<Inbox>,
     active_done: Arc<AtomicU64>,
     settled: Arc<AtomicU64>,
 }
@@ -774,31 +845,46 @@ impl Downloads {
         D: Serialize + DeserializeOwned + Send + 'static,
         E: Serialize + DeserializeOwned + Send + 'static,
     {
+        Self::worker::<D, E>(policy, service::Config::detect(None))
+    }
+
+    /// Reattach to the system queue only for the selected shared library.
+    /// `root` is the full path returned by [`crate::library_root`].
+    pub fn start_for_root<D, E>(policy: Policy, root: &Path) -> Downloads
+    where
+        D: Serialize + DeserializeOwned + Send + 'static,
+        E: Serialize + DeserializeOwned + Send + 'static,
+    {
+        Self::worker::<D, E>(policy, service::Config::detect(Some(root)))
+    }
+
+    fn worker<D, E>(policy: Policy, config: Option<service::Config>) -> Downloads
+    where
+        D: Serialize + DeserializeOwned + Send + 'static,
+        E: Serialize + DeserializeOwned + Send + 'static,
+    {
         let (tx, rx) = mpsc::channel::<Task>();
-        let status = Arc::new(Mutex::new(Status::default()));
+        let (events, inbox) = mpsc::channel();
         let active_done = Arc::new(AtomicU64::new(0));
         let settled = Arc::new(AtomicU64::new(0));
-        let shared = status.clone();
         let worker_done = active_done.clone();
         let worker_settled = settled.clone();
-        let again = tx.clone();
         std::thread::spawn(move || {
+            let service = config.and_then(|c| c.connect(events.clone()));
             for task in rx {
-                {
-                    let mut s = shared.lock().unwrap();
-                    s.queued.retain(|t| t != &task);
-                    worker_done.store(0, Ordering::Relaxed);
-                    s.current = Some((task.clone(), 0, 0));
+                if let Some(client) = service.as_ref().filter(|c| c.handles(&task)) {
+                    // A lost response may mean the system already owns the job.
+                    // Never start a second, in-process writer on submit errors.
+                    let event = match client.submit::<D, E>(&task, policy) {
+                        Ok(true) => Event::Submitted(task),
+                        result => Event::Finished(task, result.map(|_| ()), vec![]),
+                    };
+                    let _ = events.send(event);
+                    continue;
                 }
-                // Compute expected byte total off-lock so the UI thread never
-                // blocks on `.pocket-dir.json` or `installed()` filesystem I/O.
+                worker_done.store(0, Ordering::Relaxed);
                 let total = expected::<D, E>(&task, policy);
-                {
-                    let mut s = shared.lock().unwrap();
-                    if let Some((_, _, exp)) = &mut s.current {
-                        *exp = total;
-                    }
-                }
+                let _ = events.send(Event::Started(task.clone(), total));
                 let progress = |step: Step| match step {
                     Step::Bytes(n) => {
                         worker_done.fetch_add(n, Ordering::Relaxed);
@@ -808,56 +894,47 @@ impl Downloads {
                     }
                 };
                 let result = run::<D, E>(&task, policy, &progress);
-                // Scan for outdated episodes off-lock before queuing updates.
                 let updates = match (&result, &task) {
                     (Ok(()), Task::Sync { root, .. }) if policy.auto_queue_outdated => outdated::<D, E>(root, policy)
                         .into_iter()
                         .map(|(path, dir)| Task::Episode { root: root.clone(), path, dir })
-                        .collect::<Vec<_>>(),
+                        .collect(),
                     _ => Vec::new(),
                 };
-                let mut s = shared.lock().unwrap();
-                s.current = None;
-                worker_done.store(0, Ordering::Relaxed);
-                s.finished += 1;
-                match result {
-                    Err(e) => s.failures.push((task.clone(), e)),
-                    Ok(()) => {
-                        if matches!(task, Task::Sync { .. }) {
-                            s.synced += 1;
-                            for update in updates {
-                                if !s.queued.contains(&update) {
-                                    s.queued.push(update.clone());
-                                    let _ = again.send(update);
-                                }
-                            }
-                        }
-                    }
-                }
+                let _ = events.send(Event::Finished(task, result, updates));
             }
         });
-        Downloads { tx, status, active_done, settled }
+        let inbox = Mutex::new(Inbox { events: inbox, local: Status::default(), remote: Status::default() });
+        Downloads { tx, inbox, active_done, settled }
     }
 
     /// Enqueues `task` unless an identical task is already queued or running.
     pub fn push(&self, task: Task) {
-        let mut s = self.status.lock().unwrap();
-        if s.queued.contains(&task) || s.current.as_ref().is_some_and(|(t, _, _)| t == &task) {
-            return;
-        }
-        s.queued.push(task.clone());
-        let _ = self.tx.send(task);
+        let mut inbox = self.inbox.lock().unwrap();
+        inbox.drain(&self.tx);
+        inbox.enqueue(&self.tx, task);
     }
 
     /// Returns a snapshot of current progress and drains unreported failures.
     pub fn status(&self) -> Status {
-        let mut s = self.status.lock().unwrap();
-        let mut copy = s.clone();
-        s.failures.clear();
+        let mut inbox = self.inbox.lock().unwrap();
+        inbox.drain(&self.tx);
+        let mut copy = inbox.local.clone();
+        inbox.local.failures.clear();
         if let Some((_, done, _)) = &mut copy.current {
             *done = self.active_done.load(Ordering::Relaxed);
         }
-        copy.settled = self.settled.load(Ordering::Relaxed);
+        let remote = &inbox.remote;
+        if let Some(current) = &remote.current {
+            if let Some((local, _, _)) = copy.current.replace(current.clone()) {
+                copy.queued.push(local);
+            }
+        }
+        copy.queued
+            .retain(|t| !remote.queued.iter().chain(remote.current.iter().map(|c| &c.0)).any(|r| same_task(t, r)));
+        copy.queued.extend(remote.queued.iter().cloned());
+        copy.finished += remote.finished;
+        copy.settled = self.settled.load(Ordering::Relaxed) + remote.settled;
         copy
     }
 }
@@ -952,14 +1029,14 @@ mod tests {
         required_kind: Some("album"),
     };
 
-    const MPV_POLICY: Policy =
+    pub(super) const MPV_POLICY: Policy =
         Policy { allow_hidden_files: &[], pack_only_when_empty: true, auto_queue_outdated: true, required_kind: None };
 
     fn sha(bytes: &[u8]) -> String {
         hex(&Sha256::digest(bytes))
     }
 
-    fn temp(name: &str) -> PathBuf {
+    pub(super) fn temp(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("my-pocket-core-catalog-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
