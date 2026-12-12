@@ -7,7 +7,10 @@ pub mod catalog;
 pub mod images;
 pub mod natural;
 pub mod power;
+mod shared;
 pub mod volume;
+
+pub use shared::{content_dir, shared_dir};
 
 use std::path::{Path, PathBuf};
 
@@ -17,10 +20,9 @@ pub fn save_dir() -> PathBuf {
     std::env::var_os("GIZLET_SAVE_DIR").map(Into::into).unwrap_or_else(|| "save".into())
 }
 
-/// The writable library root inside `save`: `$GIZLET_SAVE_DIR/library` (when
-/// `subdir` is `None`) or `$GIZLET_SAVE_DIR/library/<subdir>`.
-pub fn library_root(save: &Path, subdir: Option<&str>) -> PathBuf {
-    let base = save.join("library");
+/// The writable `library[/<subdir>]` folder under the selected [`content_dir`].
+pub fn library_root(content: &Path, subdir: Option<&str>) -> PathBuf {
+    let base = content.join("library");
     match subdir {
         Some(sub) if !sub.is_empty() => base.join(sub),
         _ => base,
